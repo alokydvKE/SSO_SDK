@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sso-client"
-version = "0.5.0"
-description = "App launch SSO (cookie-free, server to server) for orchestrator client apps"
+version = "0.6.0"
+description = "Sign users in from the SSO orchestrator, and open other apps signed in (cookie-free, server to server)"
 requires-python = ">=3.8"
 dependencies = [
     "PyJWT>=2.6",
@@ -17,9 +17,14 @@ dependencies = [
 [project.optional-dependencies]
 # Only needed for the ready-made routers (add_sso, create_launch_redeem_router, create_launch_router).
 fastapi = ["fastapi>=0.100"]
+# For running the SDK's own tests: pip install -e ".[test]" && pytest
+test = ["pytest>=7", "fastapi>=0.100"]
 
 [project.scripts]
 sso-client = "sso_client.cli:main"
 
 [tool.setuptools]
 packages = ["sso_client"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

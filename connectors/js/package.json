@@ -1,0 +1,12 @@
+{
+  "name": "sso-landing",
+  "version": "0.6.0",
+  "private": true,
+  "description": "The /sso landing page and open-another-app helper for apps using sso-client. Copy sso-landing.js into your frontend.",
+  "type": "module",
+  "main": "sso-landing.js",
+  "types": "sso-landing.d.ts",
+  "scripts": {
+    "test": "node --test"
+  }
+}
