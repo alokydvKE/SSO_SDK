@@ -1,127 +1,201 @@
-"""Ready-made FastAPI routers.
+"""FastAPI in one call: add_sso(app, on_login=...).
 
-`add_sso(app, on_login=..., current_user_email=...)` mounts POST /sso/redeem
-and POST /sso/launch in one call.
+    from sso_client import add_sso, NoAccount
+
+    async def login_by_email(identity):              # async or plain, request optional
+        user = await users.find_active(identity.email)
+        if not user:
+            raise NoAccount()
+        return await make_session(user)               # what your /login returns
+
+    add_sso(app, on_login=login_by_email, prefix="/api")
+
+That mounts POST /api/sso/login (other apps and the portal open yours) and,
+with current_user_email=..., POST /api/sso/open (yours opens others). The
+sign-in flow itself is in signin.py.
 """
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+from starlette.responses import Response
 
-from .launch import (
-    Identity,
-    InvalidLaunchCode,
-    LaunchClient,
-    LaunchConfigError,
-    LaunchRejected,
-    OrchestratorUnavailable,
-    load_env_file,
+from .launch import LaunchClient, LaunchConfigError, LazyLaunchClient, load_env_file, logger
+from .signin import (
+    SignInFailure,
+    _acall,
+    _wants_request,
+    ahandle_launch,
+    ahandle_redeem,
 )
 
+_CODE_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {"application/json": {"schema": {
+            "type": "object", "required": ["code"],
+            "properties": {"code": {"type": "string", "description": "The one-time code from the landing page's URL"}},
+        }}},
+    },
+}
+_LAUNCH_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {"application/json": {"schema": {
+            "type": "object", "required": ["target"],
+            "properties": {
+                "target": {"type": "string", "description": "client_id of the app to open"},
+                "context": {"type": "object", "description": "Data for the target app (untrusted there)"},
+            },
+        }}},
+    },
+}
 
-class RedeemCodeBody(BaseModel):
-    """Body your landing page POSTs to the redeem endpoint."""
-    code: str = Field(min_length=1, max_length=256)
+
+def json_error(failure: SignInFailure) -> Response:
+    """The default error response: failure.to_dict() with failure.status."""
+    return JSONResponse(failure.to_dict(), status_code=failure.status)
+
+
+async def _json_body(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:  # empty or not JSON: treated as a missing code / target
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 def create_launch_redeem_router(
-    client: "LaunchClient",
-    on_login: Callable[[Identity, Request], Any],
+    client: Any,
+    on_login: Callable[..., Any],
     *,
-    path: str = "/sso/redeem",
+    path: str = "/sso/login",
     prefix: str = "",
+    on_error: Optional[Callable[..., Any]] = None,
 ) -> APIRouter:
-    """Target side of the cookie-free app launch, as one POST endpoint.
-
-    Your landing page reads the code from the URL fragment and POSTs
-    {"code": "..."} here. The SDK redeems it and verifies the identity; you only
-    write `on_login(identity, request)`, which signs `identity.email` in with
-    your app's normal session and returns whatever your login endpoint returns.
-    """
+    """Target side, as one public POST endpoint: the landing page posts
+    {"code": "..."} and gets your on_login's response, or on_error's."""
     router = APIRouter(prefix=prefix)
 
-    @router.post(path)
-    def redeem_launch_code(body: RedeemCodeBody, request: Request):
-        try:
-            identity = client.redeem(body.code)
-        except InvalidLaunchCode as exc:
-            raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message})
-        except OrchestratorUnavailable as exc:
-            raise HTTPException(status_code=503, detail={"code": exc.code, "message": "Sign-in is temporarily unavailable"})
-        except LaunchConfigError as exc:
-            raise HTTPException(status_code=503, detail={"code": exc.code, "message": "SSO is not configured on this server"})
-        except LaunchRejected as exc:
-            raise HTTPException(status_code=401, detail={"code": exc.code, "message": exc.message})
-        return on_login(identity, request)
+    @router.post(path, openapi_extra=_CODE_BODY, summary="Sign in with a launch code (SSO)")
+    async def redeem_launch_code(request: Request):
+        return await ahandle_redeem(client, await _json_body(request), on_login=on_login,
+                                    on_error=on_error or json_error, request=request)
 
     return router
-
-
-class LaunchAppBody(BaseModel):
-    """Body your frontend POSTs to open another app."""
-    target: str = Field(min_length=1, max_length=100)
-    context: Optional[Dict[str, Any]] = None
 
 
 def create_launch_router(
-    client: "LaunchClient",
-    current_user_email: Callable[..., str],
+    client: Any,
+    current_user_email: Callable[..., Any],
     *,
-    path: str = "/sso/launch",
+    path: str = "/sso/open",
     prefix: str = "",
+    on_error: Optional[Callable[..., Any]] = None,
+    launch_context: Optional[Callable[..., Any]] = None,
 ) -> APIRouter:
-    """Source side of the cookie-free app launch, as one POST endpoint.
+    """Source side, as one POST endpoint behind your login: the frontend posts
+    {"target": "<client_id>", "context": {...}} and opens the returned
+    launch_url in a new tab.
 
-    Your frontend POSTs {"target": "<client_id>", "context": {...}} and opens
-    the returned launch_url in a new tab. `current_user_email` is a FastAPI
-    dependency that returns the signed-in user's email and rejects anonymous
-    callers, like your other protected routes do.
+    current_user_email  a FastAPI dependency returning the signed-in user's email
+                        (it rejects anonymous callers, like your other routes)
+    launch_context      optional launch_context(target, context_from_browser[, request])
+                        -> the context to send; build it on the server (from your
+                        database) instead of trusting the browser's
     """
     router = APIRouter(prefix=prefix)
 
-    @router.post(path)
-    def launch_app(body: LaunchAppBody, email: str = Depends(current_user_email)):
-        try:
-            result = client.create_launch(body.target, email, body.context)
-        except OrchestratorUnavailable as exc:
-            raise HTTPException(status_code=503, detail={"code": exc.code, "message": "Sign-in is temporarily unavailable"})
-        except LaunchConfigError as exc:
-            raise HTTPException(status_code=503, detail={"code": exc.code, "message": "SSO is not configured on this server"})
-        except LaunchRejected as exc:
-            # The orchestrator refused (e.g. this app isn't an allowed source).
-            # Not 401: the user's own session is fine.
-            raise HTTPException(status_code=502, detail={"code": exc.code, "message": exc.message})
-        return {"launch_url": result.launch_url, "expires_in": result.expires_in}
+    @router.post(path, openapi_extra=_LAUNCH_BODY, summary="Open another app signed in (SSO)")
+    async def launch_app(request: Request, email: str = Depends(current_user_email)):
+        body = await _json_body(request)
+        target, context = body.get("target"), body.get("context")
+        if launch_context is not None:
+            context = await _acall(_TargetFirst(launch_context, target), context, request)
+        return await ahandle_launch(client, target, email, context,
+                                    on_error=on_error or json_error, request=request)
 
     return router
+
+
+class _TargetFirst:
+    """launch_context(target, context[, request]) in the (first[, request])
+    shape the shared helpers call."""
+
+    def __init__(self, fn: Callable[..., Any], target: Any):
+        self.fn, self.target = fn, target
+        self.takes_request = _wants_request(fn, 2)
+
+    def __call__(self, context: Any, request: Any = None) -> Any:
+        if self.takes_request:
+            return self.fn(self.target, context, request)
+        return self.fn(self.target, context)
 
 
 def add_sso(
     app: Any,
-    on_login: Optional[Callable[[Identity, Request], Any]] = None,
+    on_login: Optional[Callable[..., Any]] = None,
     *,
-    current_user_email: Optional[Callable[..., str]] = None,
-    prefix: str = "",
+    current_user_email: Optional[Callable[..., Any]] = None,
+    on_error: Optional[Callable[..., Any]] = None,
+    launch_context: Optional[Callable[..., Any]] = None,
+    settings: Any = None,
     env_file: str = ".env",
     client: Optional[LaunchClient] = None,
-) -> LaunchClient:
-    """Everything a FastAPI app needs for app launch, in one call.
+    prefix: str = "",
+    redeem_path: str = "/sso/login",
+    launch_path: str = "/sso/open",
+    require_verified_email: Optional[bool] = None,
+    required: bool = False,
+) -> Any:
+    """Everything a FastAPI app needs for SSO, in one call.
 
-    Reads the SSO_* settings `sso-client setup` wrote to `env_file`, then mounts
-      POST {prefix}/sso/redeem  if `on_login` is given: other apps can open this one
-      POST {prefix}/sso/launch  if `current_user_email` is given: this app can open others
-    and returns the LaunchClient, for calling launch_url() yourself.
-    `app` is your FastAPI app or an APIRouter.
+    on_login            on_login(identity[, request]) -> what your /login returns.
+                        Async or plain. Raise NoAccount / AccountDisabled /
+                        SignInRefused to refuse. Mounts POST {prefix}{redeem_path}.
+    current_user_email  a dependency returning the signed-in user's email.
+                        Mounts POST {prefix}{launch_path}, to open other apps.
+    on_error            on_error(failure[, request]) -> your error response, for
+                        apps with their own response format. Default: JSON
+                        {"reason", "message", "email"?} with failure.status (never 401).
+    launch_context      see create_launch_router.
+    settings            where the SSO_* settings are: a dict or any object with
+                        attributes (your settings class, a config module).
+                        Default: the SSO_* lines of `env_file`, then os.environ.
+    client              a LaunchClient you built yourself (instead of settings).
+    require_verified_email  refuse people who haven't confirmed their email with
+                        the SSO (default: SSO_REQUIRE_VERIFIED_EMAIL, else off).
+    required            True: refuse to start when SSO isn't set up. Default:
+                        start anyway, log the problem, and answer SSO_UNAVAILABLE.
+
+    Returns the client (a LazyLaunchClient unless you passed one), for calling
+    `await sso.alaunch_url(...)` from your own routes.
     """
     if on_login is None and current_user_email is None:
         raise TypeError("add_sso() needs on_login, current_user_email, or both")
+
     if client is None:
-        load_env_file(env_file)
-        client = LaunchClient.from_env()
+        overrides = {} if require_verified_email is None else {"require_verified_email": require_verified_email}
+        if settings is None:
+            load_env_file(env_file)
+
+        def build() -> LaunchClient:
+            return LaunchClient.from_config(settings, **overrides)
+
+        client = LazyLaunchClient(build)
+        problem = client.check()
+        if problem and required:
+            raise LaunchConfigError(f"SSO is not set up: {problem}", code="config_missing")
+    if not isinstance(client, LazyLaunchClient) or client.problem is None:
+        logger.info("sso_client: SSO is on for %s", client.client_id)
+
     if on_login is not None:
-        app.include_router(create_launch_redeem_router(client, on_login, prefix=prefix))
+        app.include_router(create_launch_redeem_router(
+            client, on_login, path=redeem_path, prefix=prefix, on_error=on_error))
     if current_user_email is not None:
-        app.include_router(create_launch_router(client, current_user_email, prefix=prefix))
+        app.include_router(create_launch_router(
+            client, current_user_email, path=launch_path, prefix=prefix, on_error=on_error,
+            launch_context=launch_context))
     return client
