@@ -729,14 +729,34 @@ class LaunchClient:
         logger.info("sso_client: loaded %d orchestrator key(s)", len(keys))
         return keys
 
-    def _get_json(self, url: str) -> Dict[str, Any]:
+    def signed_get(self, url: str) -> httpx.Response:
+        """GET from the orchestrator as this app. Its config and public keys
+        (/sso/config, /sso/jwks.json) answer registered apps only: the request
+        carries a client assertion, the same proof as launch and redeem."""
+        headers = {"Authorization": f"Bearer {self.build_client_assertion()}"}
         try:
-            response = self._http_client().get(url, timeout=self.timeout)
-            response.raise_for_status()
-            body = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise OrchestratorUnavailable(f"Could not fetch the orchestrator public key from {url}: {exc}",
+            response = self._http_client().get(url, headers=headers, timeout=self.timeout)
+        except httpx.HTTPError as exc:
+            raise OrchestratorUnavailable(f"Could not reach the orchestrator at {url}: {exc}",
                                           code="unreachable") from exc
+        if response.status_code in (401, 403, 404):
+            # A server that answers registered apps only says 404 to anyone
+            # else. Same error as a launch or redeem with an unknown key.
+            raise LaunchRejected(
+                f"The orchestrator didn't accept this app at {url} ({response.status_code}): check "
+                "SSO_CLIENT_ID and this app's private key, or re-run `sso-client setup`",
+                code="invalid_client", status=response.status_code)
+        if response.status_code >= 400:
+            raise OrchestratorUnavailable(f"Orchestrator error ({response.status_code}) from {url}",
+                                          code="orchestrator_error", status=response.status_code)
+        return response
+
+    def _get_json(self, url: str) -> Dict[str, Any]:
+        response = self.signed_get(url)
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
         if not isinstance(body, dict):
             raise OrchestratorUnavailable(f"Unexpected answer from {url}", code="bad_response")
         return body

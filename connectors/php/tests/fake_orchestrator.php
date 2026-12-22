@@ -35,30 +35,67 @@ function refuse(int $status, string $code, string $message): void
     answer($status, ['detail' => ['code' => $code, 'message' => $message]]);
 }
 
-/** The app that signed the assertion, or null (after answering 401). */
-function client_from_assertion(array &$state, $assertion): ?string
+/**
+ * The app that signed the assertion, or null (after answering 401, or 404 with
+ * $asNotFound: the config and keys look like an unknown page to anyone else).
+ */
+function client_from_assertion(array &$state, $assertion, bool $asNotFound = false): ?string
 {
+    $no = function (string $message) use ($asNotFound) {
+        if ($asNotFound) {
+            answer(404, ['detail' => 'Not Found']);
+        } else {
+            refuse(401, 'invalid_client', $message);
+        }
+        return null;
+    };
     $parts = is_string($assertion) ? explode('.', $assertion) : [];
     if (count($parts) !== 3) {
-        refuse(401, 'invalid_client', 'Missing or malformed client assertion');
-        return null;
+        return $no('Missing or malformed client assertion');
     }
     $claims = json_decode(b64url_decode($parts[1]), true);
     $app = is_array($claims) && isset($claims['iss']) ? $claims['iss'] : '';
     if (!isset($state['apps'][$app]['public'])) {
-        refuse(401, 'invalid_client', 'Unknown client');
-        return null;
+        return $no('Unknown client');
     }
     $ok = openssl_verify($parts[0] . '.' . $parts[1], b64url_decode($parts[2]),
         openssl_pkey_get_public($state['apps'][$app]['public']), OPENSSL_ALGO_SHA256) === 1;
     $now = time();
     if (!$ok || $claims['sub'] !== $app || $claims['aud'] !== 'orchestrator' || $claims['exp'] < $now
         || $claims['exp'] - $claims['iat'] > 900 || in_array($claims['jti'], $state['jti'], true)) {
-        refuse(401, 'invalid_client', 'Client assertion rejected');
-        return null;
+        return $no('Client assertion rejected');
     }
     $state['jti'][] = $claims['jti'];
     return $app;
+}
+
+/** The app signing a GET (Authorization: Bearer <assertion>), or null after a 404. */
+function signed_app(array &$state): ?string
+{
+    $header = isset($_SERVER['HTTP_AUTHORIZATION']) ? $_SERVER['HTTP_AUTHORIZATION'] : '';
+    if ($header === '' && function_exists('getallheaders')) {
+        foreach (getallheaders() as $name => $value) {
+            if (strtolower($name) === 'authorization') {
+                $header = $value;
+            }
+        }
+    }
+    $pieces = explode(' ', $header, 2);
+    $assertion = count($pieces) === 2 && strtolower($pieces[0]) === 'bearer' ? trim($pieces[1]) : null;
+    return client_from_assertion($state, $assertion, true);
+}
+
+function sso_config(string $base, array $state): array
+{
+    return [
+        'redeem_endpoint' => "$base/sso/redeem",
+        'launch_endpoint' => "$base/sso/launch",
+        'setup_endpoint' => "$base/sso/setup",
+        'jwks_uri' => "$base/sso/jwks.json",
+        'audience' => 'orchestrator',
+        'identity_token_issuer' => 'orchestrator',
+        'orchestrator_public_key_pem' => $state['orch_keys'][0]['public'],
+    ];
 }
 
 $stateFile = getenv('FAKE_SSO_STATE');
@@ -74,18 +111,16 @@ $state['requests'][] = $_SERVER['REQUEST_METHOD'] . ' ' . $path;
 
 switch ($path) {
     case '/sso/config':
-        answer(200, [
-            'redeem_endpoint' => "$base/sso/redeem",
-            'launch_endpoint' => "$base/sso/launch",
-            'setup_endpoint' => "$base/sso/setup",
-            'jwks_uri' => "$base/sso/jwks.json",
-            'audience' => 'orchestrator',
-            'identity_token_issuer' => 'orchestrator',
-            'orchestrator_public_key_pem' => $state['orch_keys'][0]['public'],
-        ]);
+        if (signed_app($state) === null) {
+            break;
+        }
+        answer(200, sso_config($base, $state));
         break;
 
     case '/sso/jwks.json':
+        if (signed_app($state) === null) {
+            break;
+        }
         $state['jwks_fetches']++;
         $keys = [];
         foreach ($state['orch_keys'] as $key) {
@@ -109,7 +144,7 @@ switch ($path) {
         $pem = preg_replace('/-----[A-Z ]+-----|\s+/', '', $body['public_key_pem']);
         answer(200, ['client_id' => $app, 'project_name' => 'MaxDiff Optimizer',
             'fingerprint' => hash('sha256', base64_decode($pem)), 'landing_url' => $body['landing_url'],
-            'allowed_sources' => []]);
+            'allowed_sources' => [], 'config' => sso_config($base, $state)]);
         break;
 
     case '/sso/redeem':

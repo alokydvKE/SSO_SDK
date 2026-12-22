@@ -29,14 +29,22 @@ without codes or keys. **What you write:** how to sign a user in by email, and
 
 ### 1. Install
 
-```bash
-pip install "sso-client[fastapi] @ git+https://github.com/alokydvKE/SSO_SDK.git@v0.6.0"   # FastAPI apps
-pip install "sso-client @ git+https://github.com/alokydvKE/SSO_SDK.git@v0.6.0"            # any other Python app
+The SDK comes as one file, `sso_client-0.7.0-py3-none-any.whl`: download it
+from the app's **Integration setup** in the SSO portal (step 1), or get it from
+the SSO team (the SDK's repo is private). Put it in your app's repo, in a
+`vendor/` folder, and add this line to `requirements.txt`:
+
+```text
+./vendor/sso_client-0.7.0-py3-none-any.whl
 ```
 
-Python 3.8 or newer. Pin a release tag, so a new SDK release never changes a
-running app. **Not Python?** PHP has a one-file drop-in, and any frontend can
-use the landing-page helper: see [Other languages](#other-languages).
+Then `pip install -r requirements.txt`, run from the folder that holds
+`requirements.txt`. Your servers and CI need no access to the SDK's repo.
+
+Python 3.8 or newer. The file name carries the version, so a new SDK release
+never changes a running app until you swap the file. **Not Python?** PHP has a
+one-file drop-in, and any frontend can use the landing-page helper: see
+[Other languages](#other-languages).
 
 ### 2. Register the app (one command)
 
@@ -352,7 +360,9 @@ Keys are never shown in errors, logs or `repr()`.
 
 - **Your private key** is made on your machine by `setup`; only the public key
   is sent. The SDK refuses RSA keys under 2048 bits.
-- **Every request to the SSO is signed** with a short-lived assertion (single use).
+- **Every request to the SSO is signed** with a short-lived assertion (single use),
+  reading its config and public keys included: the SSO shows those to registered
+  apps only, and answers anyone else as if the page didn't exist.
 - **The SSO's answer is verified** before your `on_login` runs: RS256 signature,
   issuer, audience = your app (a token meant for another app is refused),
   expiry (30 s clock leeway). `sso-client check` reports a server clock that is off.
@@ -411,7 +421,8 @@ with their reason, code, email and source: `ERROR` for `SSO_UNAVAILABLE` and
 
 ### Raw HTTP contract (apps not in Python)
 
-- `POST {orchestrator}/sso/setup` `{setup_code, public_key_pem, landing_url}` → `{client_id, project_name, fingerprint, landing_url, allowed_sources}` (no assertion: the setup code is the credential)
+- `POST {orchestrator}/sso/setup` `{setup_code, public_key_pem, landing_url}` → `{client_id, project_name, fingerprint, landing_url, allowed_sources, config}` (no assertion: the setup code is the credential; `config` is the same as `/sso/config`)
+- `GET {orchestrator}/sso/config` and `GET {orchestrator}/sso/jwks.json`, with the header `Authorization: Bearer <client_assertion>` → the config and the SSO's public keys. Without a valid assertion: `404`.
 - `POST {orchestrator}/sso/launch` `{client_assertion, target, email, context?}` → `{launch_url, expires_in}`
 - `POST {orchestrator}/sso/redeem` `{client_assertion, code}` → `{identity_token, email, source, context, expires_in}`
 - `client_assertion`: RS256 JWT `{iss: client_id, sub: client_id, aud: "orchestrator", iat, exp (≤ 10 min), jti (unique)}` signed with your private key.
@@ -419,6 +430,23 @@ with their reason, code, email and source: `ERROR` for `SSO_UNAVAILABLE` and
 - Errors: `{"detail": {"code": "...", "message": "..."}}`.
 
 ---
+
+## Upgrading from 0.6
+
+Swap the file and the line in `requirements.txt`, reinstall, restart, and run
+`sso-client check`. No code or `.env` changes.
+
+What changed:
+
+- **The SSO's config and public keys are for registered apps only.** 0.7 signs
+  its requests for `/sso/config` and `/sso/jwks.json` with the app's key, as it
+  already did for launch and redeem. An SSO server that requires this
+  (`DISCOVERY_ACCESS=signed`, its default) answers 0.6 and older with 404, so
+  their sign-ins fail there: update every app before such a server goes live.
+  0.7 still works with older SSO servers.
+- **`setup --code`** gets the SSO's config in the setup answer, so it makes no
+  unsigned request at all.
+- **Installed from a wheel file** instead of the GitHub URL (the repo is private).
 
 ## Upgrading from 0.5
 
@@ -460,3 +488,25 @@ no network. The connectors have their own:
 php connectors/php/tests/run_tests.php        # PHP 7.2+ with openssl and curl
 cd connectors/js && node --test               # Node 18+
 ```
+
+## Releasing a version
+
+1. Set the new version in **both** `pyproject.toml` and `sso_client/__init__.py`,
+   and add an "Upgrading from ..." note above if apps must do anything.
+2. Run the tests (`pytest`, and the connector tests if a connector changed).
+3. Build the file apps install:
+   ```bash
+   pip install build
+   python -m build --wheel        # -> dist/sso_client-X.Y.Z-py3-none-any.whl
+   ```
+4. Commit, tag `vX.Y.Z`, push the tag, and attach the `.whl` (and
+   `connectors/php/SsoClient.php` if it changed) to the GitHub release.
+5. Put the files on the SSO server, so super admins can download them from an
+   app's Integration setup: on the portal, **Access management → SDK → Upload
+   file**, once per changed file (`dist/sso_client-X.Y.Z-py3-none-any.whl`,
+   and `connectors/php/SsoClient.php`, `connectors/js/sso-landing.js` or
+   `sso-landing.d.ts` if they changed). No deploy needed; the new wheel is
+   offered at once and **Make current** there goes back a version.
+6. In each app: replace the file in `vendor/` (PHP apps: `SsoClient.php`),
+   change the version in `requirements.txt`, `pip install -r requirements.txt`,
+   restart, and run `sso-client check` (PHP: `php SsoClient.php check`).

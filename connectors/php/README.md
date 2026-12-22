@@ -2,7 +2,7 @@
 
 `SsoClient.php` is one file: copy it into your backend folder. It needs
 PHP 7.2 or newer with the `openssl` and `curl` extensions, and no Composer.
-It works like the Python SDK (`sso-client` 0.6): the same setup code, `.env`
+It works like the Python SDK (`sso-client` 0.7): the same setup code, `.env`
 block, error reasons and JSON answers.
 
 ## 1. Set up (once)
@@ -123,13 +123,21 @@ The target app must accept yours: an SSO super admin adds your app id under
 ## Security
 
 - Your private key is made on your server and never leaves it.
-- Every request to the SSO is signed with a short-lived, single-use assertion.
+- Every request to the SSO is signed with a short-lived, single-use assertion,
+  reading its config and public keys included: the SSO shows those to
+  registered apps only (anyone else gets 404). `setup` needs no signature:
+  the setup code is the proof, and the config comes back with it.
 - The SSO's answer is verified before your function runs: RS256 signature,
   issuer, audience (a token for another app is refused), expiry.
 - https only, except to `localhost` or with `SSO_ALLOW_HTTP=true`.
 - The SSO's keys are fetched from it and kept in a cache file signed with a
   secret derived from your private key, so a key planted in that file is
   ignored. When the SSO changes keys, the new one is fetched (at most every 10 s).
+
+## Updating
+
+Copy the new `SsoClient.php` over the old one and run `php SsoClient.php check`.
+`.env` and `keys/` stay as they are; no new setup code is needed.
 
 ## Tests
 

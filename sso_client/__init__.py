@@ -50,7 +50,7 @@ from .signin import (
     handle_redeem,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     # FastAPI (imported on first use)

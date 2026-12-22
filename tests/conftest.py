@@ -3,7 +3,8 @@
 It behaves like the real one where the SDK depends on it: it checks each
 client assertion against the app's public key (signature, audience, single-use
 jti), keeps launch codes single use, signs identity tokens with its own key
-(kid in the header), and publishes that key in /sso/config and /sso/jwks.json.
+(kid in the header), and publishes that key in /sso/config and /sso/jwks.json,
+to registered apps only (a signed request; 404 to anyone else).
 No network: httpx.MockTransport answers in-process.
 """
 from __future__ import annotations
@@ -69,6 +70,10 @@ class FakeOrchestrator:
         self.redeem_error: Optional[httpx.Response] = None
         self.date_header: Optional[str] = None
         self.down = False
+        # False: like an SSO server with DISCOVERY_ACCESS=signed (the default),
+        # /sso/config and /sso/jwks.json answer registered apps only (404 to
+        # anyone else). True: like an older server that shows them to anyone.
+        self.public_discovery = False
 
     # ---- test helpers ----
 
@@ -98,21 +103,28 @@ class FakeOrchestrator:
 
     # ---- the orchestrator ----
 
+    def config(self) -> Dict[str, Any]:
+        return {
+            "audience": "orchestrator",
+            "config_uri": f"{BASE}/sso/config", "jwks_uri": f"{BASE}/sso/jwks.json",
+            "launch_endpoint": f"{BASE}/sso/launch", "redeem_endpoint": f"{BASE}/sso/redeem",
+            "setup_endpoint": f"{BASE}/sso/setup",
+            "identity_token_issuer": "orchestrator",
+            "orchestrator_public_key_pem": self.signing.public_pem,
+        }
+
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.replace("/auth_orchestrator", "", 1)
         self.requests.append((request.method, path))
         if self.down:
             raise httpx.ConnectError("connection refused", request=request)
         headers = {"date": self.date_header} if self.date_header else {}
+        if request.method == "GET" and path in ("/sso/config", "/sso/jwks.json") and not self.public_discovery:
+            scheme, _, assertion = request.headers.get("authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or self._authenticate(assertion) is None:
+                return httpx.Response(404, json={"detail": "Not Found"})
         if request.method == "GET" and path == "/sso/config":
-            return httpx.Response(200, headers=headers, json={
-                "issuer": "orchestrator", "audience": "orchestrator",
-                "config_uri": f"{BASE}/sso/config", "jwks_uri": f"{BASE}/sso/jwks.json",
-                "launch_endpoint": f"{BASE}/sso/launch", "redeem_endpoint": f"{BASE}/sso/redeem",
-                "setup_endpoint": f"{BASE}/sso/setup",
-                "identity_token_issuer": "orchestrator",
-                "orchestrator_public_key_pem": self.signing.public_pem,
-            })
+            return httpx.Response(200, headers=headers, json=self.config())
         if request.method == "GET" and path == "/sso/jwks.json":
             jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.signing.key.public_key()))
             jwk.update({"kid": self.kid, "use": "sig", "alg": "RS256"})

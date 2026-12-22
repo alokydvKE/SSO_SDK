@@ -46,8 +46,19 @@ class TestCheck:
         with pytest.raises(SystemExit):
             check(http=orchestrator.client())
         out = capsys.readouterr().out
-        assert "FAIL  app key:" in out and "(invalid_client)" in out
+        # The SSO shows its config to registered apps only, so this is where it shows.
+        assert "FAIL  app key: the orchestrator doesn't accept this app (invalid_client)" in out
         assert "re-run `sso-client setup`" in out
+
+    def test_reads_the_config_as_the_app(self, env, orchestrator, capsys):
+        check(http=orchestrator.client())
+        assert "All good" in capsys.readouterr().out
+        assert ("GET", "/sso/config") in orchestrator.requests  # signed, or the fake would have said 404
+
+    def test_an_older_sso_server_that_shows_its_config_to_anyone(self, env, orchestrator, capsys):
+        orchestrator.public_discovery = True
+        check(http=orchestrator.client())
+        assert "All good" in capsys.readouterr().out
 
     def test_orchestrator_unreachable(self, env, orchestrator, capsys):
         orchestrator.down = True
@@ -98,14 +109,19 @@ class SetupServer:
         self.sources = []
         self.landing_url = None
         self.codes = {CODE: False}  # setup code -> used
-        self.no_setup_endpoint = False
+        self.no_setup_endpoint = False   # an SSO server from before setup codes
+        self.older_server = False        # setup answer without config; config open to anyone
+        self.paths = []                  # (method, path, signed) of every call
 
     def orchestrator(self) -> FakeOrchestrator:
         return FakeOrchestrator(self.registered[-1], self.orchestrator_keys)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.replace("/auth_orchestrator", "", 1)
+        self.paths.append((request.method, path, "authorization" in request.headers))
         if path == "/sso/setup":
+            if self.no_setup_endpoint:
+                return httpx.Response(404, json={"detail": "Not Found"})
             assert "authorization" not in request.headers  # no admin involved
             body = json.loads(request.content)
             if self.codes.get(body["setup_code"]) is not False:
@@ -114,17 +130,15 @@ class SetupServer:
             self.codes[body["setup_code"]] = True
             self.registered.append(body["public_key_pem"])
             self.landing_url = body.get("landing_url") or self.landing_url
-            return httpx.Response(200, json={
-                "client_id": APP_ID, "project_name": "My App", "fingerprint": "ab:cd",
-                "landing_url": self.landing_url, "allowed_sources": ["insignai"],
-                "orchestrator_url": BASE})
-        if path == "/sso/config" and self.no_setup_endpoint:
-            response = FakeOrchestrator("", self.orchestrator_keys).handle(request)
-            config = response.json()
-            config.pop("setup_endpoint")
-            return httpx.Response(200, json=config)
+            answer = {"client_id": APP_ID, "project_name": "My App", "fingerprint": "ab:cd",
+                      "landing_url": self.landing_url, "allowed_sources": ["insignai"], "orchestrator_url": BASE}
+            if not self.older_server:
+                answer["config"] = self.orchestrator().config()
+            return httpx.Response(200, json=answer)
         if path.startswith("/sso/"):
-            return FakeOrchestrator("", self.orchestrator_keys).handle(request)
+            orchestrator = FakeOrchestrator(self.registered[-1] if self.registered else "", self.orchestrator_keys)
+            orchestrator.public_discovery = self.older_server
+            return orchestrator.handle(request)
         assert request.headers["authorization"] == "Bearer admin-token"
         body = json.loads(request.content) if request.content else {}
         if path == "/create_project":
@@ -201,6 +215,11 @@ class TestSetup:
         check(str(tmp_path / ".env"), http=server.orchestrator().client())
         assert "All good" in capsys.readouterr().out
 
+    def test_the_admin_way_reads_the_config_as_the_app(self, server, tmp_path):
+        setup(server, tmp_path)
+        sso_gets = [(m, p, signed) for m, p, signed in server.paths if p.startswith("/sso/")]
+        assert sso_gets == [("GET", "/sso/config", True)]
+
     def test_pin_orchestrator_key(self, server, tmp_path, orchestrator_keys):
         env = setup(server, tmp_path, "--pin-orchestrator-key")
         assert "SSO_ORCHESTRATOR_PUBLIC_KEY_PATH=./keys/orchestrator_public.pem" in env
@@ -267,6 +286,24 @@ class TestSetupCode:
         with pytest.raises(SystemExit):
             setup(server, tmp_path, how=("--code", CODE))
         assert "doesn't take setup codes yet" in capsys.readouterr().err
+
+    def test_no_unsigned_request_but_the_code_itself(self, server, tmp_path):
+        setup(server, tmp_path, how=("--code", CODE))
+        # The config came with the setup answer: no GET at all.
+        assert [(m, p) for m, p, _ in server.paths] == [("POST", "/sso/setup")]
+
+    def test_pinning_the_sso_key_with_a_code(self, server, tmp_path, orchestrator_keys):
+        env = setup(server, tmp_path, "--pin-orchestrator-key", how=("--code", CODE))
+        assert "SSO_ORCHESTRATOR_PUBLIC_KEY_PATH=./keys/orchestrator_public.pem" in env
+        assert (tmp_path / "keys" / "orchestrator_public.pem").read_text(encoding="utf-8") == orchestrator_keys.public_pem
+
+    def test_an_older_sso_server_without_config_in_the_answer(self, server, tmp_path, capsys):
+        server.older_server = True
+        env = setup(server, tmp_path, "--pin-orchestrator-key", how=("--code", CODE))
+        assert "SSO_ORCHESTRATOR_PUBLIC_KEY_PATH=" in env
+        assert ("GET", "/sso/config", True) in server.paths  # read as the app, after registering
+        check(str(tmp_path / ".env"), http=server.orchestrator().client())
+        assert "All good" in capsys.readouterr().out
 
     def test_allowed_sources_stay_with_the_admins(self, server, tmp_path, capsys):
         setup(server, tmp_path, "--allowed-sources", "persona_ai", how=("--code", CODE))

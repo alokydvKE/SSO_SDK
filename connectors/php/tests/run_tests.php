@@ -161,6 +161,14 @@ try {
     $app = state()['apps']['maxdiff'];
     check($app['landing_url'] === 'http://localhost:5600/sso', 'the landing URL is <app-url>/sso');
     check(strpos($app['public'], 'PUBLIC KEY') !== false && strpos($app['public'], 'PRIVATE') === false, 'only the public key is sent');
+    check(state()['requests'] === ['POST /sso/setup'], 'setup sends one request: the code (the config comes back with it)',
+        json_encode(state()['requests']));
+    foreach (['/sso/config', '/sso/jwks.json'] as $path) {
+        $r = SsoClient::http('GET', $orch . $path, null);
+        check($r['status'] === 404, "$path without the app's signature looks like an unknown page");
+        $r = SsoClient::http('GET', $orch . $path, null, 10.0, ['Authorization: Bearer not.a.token']);
+        check($r['status'] === 404, "$path with a made-up signature too");
+    }
     list($exit, , $err) = run_cli(['setup', '--code', $setupCode, '--app-url', 'http://localhost:5600', '--orchestrator', $orch], "$tmp/app");
     check($exit === 2 && strpos($err, 'setup code was refused (400)') !== false, 'a used setup code is refused', $err);
     list($exit, , $err) = run_cli(['setup', '--code', 'maxdiff:short', '--app-url', 'http://x.test', '--orchestrator', $orch], "$tmp/app");

@@ -5,7 +5,7 @@
  *
  * One file, no Composer. PHP 7.2+ with the openssl and curl extensions. It
  * uses the same settings, .env block, error reasons and JSON answers as the
- * Python SDK (sso-client 0.6), so the /sso landing page and sso-landing.js
+ * Python SDK (sso-client 0.7), so the /sso landing page and sso-landing.js
  * work with a PHP backend unchanged.
  *
  * 1. Set up, once, in the backend folder, with a setup code from the app's
@@ -117,7 +117,7 @@ class SsoRefused extends RuntimeException
 
 final class SsoClient
 {
-    const VERSION = '0.6.0';
+    const VERSION = '0.7.0';
     const ASSERTION_TTL_SECONDS = 300;
     const CLOCK_LEEWAY_SECONDS = 30;
     /** The orchestrator's keys are fetched again, at most this often, when a token has a key id we don't know. */
@@ -633,13 +633,30 @@ final class SsoClient
         return $key === false ? null : $key;
     }
 
+    /**
+     * GET from the orchestrator as this app. Its config and public keys
+     * (/sso/config, /sso/jwks.json) answer registered apps only: the request
+     * carries a client assertion, the same proof as launch and redeem.
+     * @return array the http() answer
+     */
+    public function signedGet(string $url): array
+    {
+        $answer = self::http('GET', $url, null, $this->timeout, ['Authorization: Bearer ' . $this->buildClientAssertion()]);
+        if (isset($answer['errno'])) {
+            throw new SsoError('SSO_UNAVAILABLE', "Could not reach the orchestrator at $url: {$answer['error']}", 'unreachable');
+        }
+        if (in_array($answer['status'], [401, 403, 404], true)) {
+            // A server that answers registered apps only says 404 to anyone else.
+            throw new SsoError('SSO_UNAVAILABLE', "The orchestrator didn't accept this app at $url ({$answer['status']}): "
+                . "check SSO_CLIENT_ID and this app's private key, or re-run setup", 'invalid_client');
+        }
+        return $answer;
+    }
+
     /** @return array<string,string> kid => PEM */
     private function fetchKeys(): array
     {
-        $answer = self::http('GET', $this->jwksUri, null, $this->timeout);
-        if (isset($answer['errno'])) {
-            throw new SsoError('SSO_UNAVAILABLE', "Could not fetch the orchestrator keys from {$this->jwksUri}: {$answer['error']}", 'unreachable');
-        }
+        $answer = $this->signedGet($this->jwksUri);
         if ($answer['status'] !== 200 || !is_array($answer['json']) || !isset($answer['json']['keys']) || !is_array($answer['json']['keys'])) {
             throw new SsoError('SSO_UNAVAILABLE', "Unexpected answer ({$answer['status']}) from {$this->jwksUri}", 'bad_response');
         }
@@ -1118,22 +1135,7 @@ final class SsoClient
         $keysDir = rtrim(isset($o['keys-dir']) ? $o['keys-dir'] : './keys', '/\\');
         echo "Setting up $clientId on $base\n";
 
-        // 1. where to send the code
-        $answer = self::http('GET', "$base/sso/config", null);
-        if (isset($answer['errno']) || $answer['status'] !== 200 || !is_array($answer['json'])) {
-            return self::fail("could not read $base/sso/config: " . (isset($answer['error']) ? $answer['error'] : 'status ' . $answer['status']));
-        }
-        $config = $answer['json'];
-        if (empty($config['setup_endpoint'])) {
-            return self::fail("this SSO server doesn't take setup codes yet: ask your SSO admin to update it");
-        }
-        try {
-            self::checkUrl("the SSO's setup endpoint", $config['setup_endpoint'], $allowHttp);
-        } catch (SsoError $e) {
-            return self::fail($e->getMessage());
-        }
-
-        // 2. the key pair; only the public half is sent
+        // 1. the key pair; only the public half is sent
         $privatePath = $keysDir . DIRECTORY_SEPARATOR . $clientId . '_private.pem';
         $created = !empty($o['rotate-key']) || !is_file($privatePath);
         if ($created) {
@@ -1155,12 +1157,16 @@ final class SsoClient
             $publicPem = openssl_pkey_get_details($key)['key'];
         }
 
-        // 3. register the public key and the landing URL, spending the code
-        $answer = self::http('POST', $config['setup_endpoint'], [
+        // 2. register the public key and the landing URL, spending the code. The
+        //    answer carries the SSO's config (the code is the proof: no key yet).
+        $answer = self::http('POST', "$base/sso/setup", [
             'setup_code' => $code, 'public_key_pem' => $publicPem, 'landing_url' => $landingUrl,
         ]);
         if (isset($answer['errno'])) {
             return self::fail('could not reach the SSO server: ' . $answer['error']);
+        }
+        if ($answer['status'] === 404 || $answer['status'] === 405) {
+            return self::fail("this SSO server doesn't take setup codes yet: ask your SSO admin to update it");
         }
         if ($answer['status'] !== 200 || !is_array($answer['json'])) {
             $error = self::errorFrom($answer['json'], $answer['status']);
@@ -1171,6 +1177,22 @@ final class SsoClient
         echo '  ' . ($created ? 'generated' : 'reused') . " $privatePath  (secret: keep it out of git)\n";
         echo '  public key registered, fingerprint ' . (isset($saved['fingerprint']) ? $saved['fingerprint'] : '?') . "\n";
         echo '  landing URL ' . (isset($saved['landing_url']) ? $saved['landing_url'] : $landingUrl) . "\n";
+
+        // 3. the SSO's config (audience, issuer): in the setup answer, or read as
+        //    this app now that its key is registered (an older SSO server).
+        $config = isset($saved['config']) && is_array($saved['config']) ? $saved['config'] : null;
+        if ($config === null) {
+            try {
+                $client = new self(['client_id' => $clientId, 'private_key_path' => $privatePath,
+                    'orchestrator_url' => $base, 'allow_http' => $allowHttp]);
+                $config = $client->signedGet("$base/sso/config")['json'];
+            } catch (SsoError $e) {
+                return self::fail("the key is registered, but the SSO's config couldn't be read: " . $e->getMessage());
+            }
+            if (!is_array($config)) {
+                return self::fail("the key is registered, but the SSO's config couldn't be read");
+            }
+        }
 
         // 4. .env
         $lines = [
@@ -1218,8 +1240,20 @@ final class SsoClient
         $report(true, "settings: app {$client->clientId}, private key loaded");
 
         if ($client->orchestratorUrl !== '') {
-            $answer = self::http('GET', $client->orchestratorUrl . '/sso/config', null, $client->timeout);
-            if (isset($answer['errno']) || $answer['status'] !== 200) {
+            // Read as this app: the SSO shows its config to registered apps only.
+            try {
+                $answer = $client->signedGet($client->orchestratorUrl . '/sso/config');
+            } catch (SsoError $e) {
+                if ($e->cause === 'invalid_client') {
+                    $report(false, "app key: the orchestrator doesn't accept this app (invalid_client)",
+                        'check SSO_CLIENT_ID and the private key, or get a new setup code and re-run setup');
+                } else {
+                    $report(false, "orchestrator: can't read {$client->orchestratorUrl}/sso/config: " . $e->getMessage(),
+                        'check SSO_ORCHESTRATOR_URL, and that this server can reach it');
+                }
+                return 1;
+            }
+            if ($answer['status'] !== 200) {
                 $report(false, "orchestrator: can't read {$client->orchestratorUrl}/sso/config", 'check SSO_ORCHESTRATOR_URL, and that this server can reach it');
                 return 1;
             }

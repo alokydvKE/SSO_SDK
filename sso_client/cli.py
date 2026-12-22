@@ -261,19 +261,16 @@ def _register_with_admin(http: httpx.Client, base: str, args: argparse.Namespace
             "allowed_sources": saved["allowed_sources"]}
 
 
-def _register_with_code(http: httpx.Client, cfg: dict, args: argparse.Namespace, code: str,
+def _register_with_code(http: httpx.Client, base: str, args: argparse.Namespace, code: str,
                         landing_url: str, public_pem: str) -> dict:
     """The setup-code way: one call, no admin password. Which apps may open
-    this one stays with the SSO admins."""
-    endpoint = cfg.get("setup_endpoint")
-    if not endpoint:
+    this one stays with the SSO admins. The answer carries the SSO's config
+    (the setup code is the proof: the app has no key registered yet)."""
+    resp = http.post(f"{base}/sso/setup",
+                     json={"setup_code": code, "public_key_pem": public_pem, "landing_url": landing_url})
+    if resp.status_code in (404, 405):
         _fail("this SSO server doesn't take setup codes yet: ask your SSO admin to update it, "
               "or use --client-id with --admin-user")
-    try:
-        _check_url("the SSO's setup endpoint", endpoint, args.allow_http)
-    except LaunchConfigError as exc:
-        _fail(exc.message)
-    resp = http.post(endpoint, json={"setup_code": code, "public_key_pem": public_pem, "landing_url": landing_url})
     if resp.status_code != 200:
         _fail(f"the setup code was refused ({resp.status_code}): {_detail(resp)}")
     saved = resp.json()
@@ -281,6 +278,16 @@ def _register_with_code(http: httpx.Client, cfg: dict, args: argparse.Namespace,
     if args.allowed_sources is not None:
         print("  note: --allowed-sources is ignored with --code; your SSO admin sets which apps may open this one")
     return saved
+
+
+def _config_as_app(http: httpx.Client, base: str, client_id: str, private_pem: str, allow_http: bool) -> dict:
+    """The SSO's config, read as this app (signed with its just-registered key)."""
+    try:
+        client = LaunchClient.from_settings(client_id=client_id, private_key=private_pem, orchestrator_url=base,
+                                            http_client=http, allow_http=allow_http)
+        return client._get_json(client.config_uri)
+    except LaunchError as exc:
+        _fail(f"the key is registered, but the SSO's config couldn't be read: {exc.message}")
 
 
 def cmd_setup(args: argparse.Namespace, http: httpx.Client | None = None) -> None:
@@ -315,17 +322,7 @@ def cmd_setup(args: argparse.Namespace, http: httpx.Client | None = None) -> Non
     keys_dir = pathlib.Path(args.keys_dir)
     print(f"Setting up {client_id} on {base}")
 
-    # 1. discovery: the endpoints
-    try:
-        response = http.get(f"{base}/sso/config")
-        response.raise_for_status()  # returns None on httpx 0.24.0: don't chain
-        cfg = response.json()
-    except Exception as exc:
-        _fail(f"could not read {base}/sso/config: {exc}")
-    if not (cfg.get("launch_endpoint") and cfg.get("redeem_endpoint")):
-        _fail("this orchestrator does not support app launch (no launch_endpoint in /sso/config)")
-
-    # 2. key pair; only the public half is sent
+    # 1. key pair; only the public half is sent
     private_pem, public_pem, created = _load_or_create_keypair(
         keys_dir, env_file, client_id, args.rotate_key, args.key_in_env,
     )
@@ -335,7 +332,7 @@ def cmd_setup(args: argparse.Namespace, http: httpx.Client | None = None) -> Non
         key_place = f"{env_file}: {PRIVATE_KEY_VAR}"
         # Saved now, not in step 4, so a failure below can't lose the key
         # that is about to be registered.
-        _write_env_block(env_file, _render_launch_env(client_id, base, cfg, key_setting, "", args.allow_http))
+        _write_env_block(env_file, _render_launch_env(client_id, base, {}, key_setting, "", args.allow_http))
         _owner_only(env_file)
     else:
         if created or not private_path.exists():
@@ -343,10 +340,10 @@ def cmd_setup(args: argparse.Namespace, http: httpx.Client | None = None) -> Non
         key_setting = f"SSO_CLIENT_PRIVATE_KEY_PATH={_path_for_env(private_path, env_file)}"
         key_place = str(private_path)
 
-    # 3. register: the public key, where launch links open (and, as an admin,
+    # 2. register: the public key, where launch links open (and, as an admin,
     #    which apps may send users here)
     if code:
-        saved = _register_with_code(http, cfg, args, code, landing_url, public_pem)
+        saved = _register_with_code(http, base, args, code, landing_url, public_pem)
     else:
         saved = _register_with_admin(http, base, args, client_id, app_url, landing_url, public_pem)
     print(f"  {'generated' if created else 'reused'} {key_place}  (secret: keep it out of git)")
@@ -355,6 +352,11 @@ def cmd_setup(args: argparse.Namespace, http: httpx.Client | None = None) -> Non
         print(f"  note: {private_path} is not used any more; you can delete it")
     print(f"  landing URL {saved.get('landing_url')}")
     print(f"  can be opened from: {', '.join(['the SSO portal'] + list(saved.get('allowed_sources') or []))}")
+
+    # 3. the SSO's config (audience, issuer, its public key): in the setup
+    #    answer, or read as this app now that its key is registered (the SSO
+    #    shows its config to registered apps only).
+    cfg = saved.get("config") or _config_as_app(http, base, client_id, private_pem, args.allow_http)
 
     # 4. .env
     # By default the SDK fetches the orchestrator's public key from
@@ -408,11 +410,19 @@ def cmd_check(args: argparse.Namespace, http: httpx.Client | None = None) -> Non
         # 2. the orchestrator answers, over https, and the clocks agree
         config_uri = client.config_uri or ""
         if config_uri:
+            # Read as this app: the SSO shows its config to registered apps only.
             try:
-                response = client._http_client().get(config_uri, timeout=client.timeout)
-                response.raise_for_status()
+                response = client.signed_get(config_uri)
                 config = response.json()
-            except (httpx.HTTPError, ValueError) as exc:
+            except LaunchError as exc:
+                if exc.code == "invalid_client":
+                    _report(False, f"app key: the orchestrator doesn't accept this app ({exc.code})",
+                            "check SSO_CLIENT_ID and the private key, or re-run `sso-client setup` for this app")
+                else:
+                    _report(False, f"orchestrator: can't read {config_uri}: {exc.message}",
+                            "check SSO_ORCHESTRATOR_URL, and that this server can reach it")
+                raise SystemExit(1)
+            except ValueError as exc:
                 _report(False, f"orchestrator: can't read {config_uri}: {exc}",
                         "check SSO_ORCHESTRATOR_URL, and that this server can reach it")
                 raise SystemExit(1)
