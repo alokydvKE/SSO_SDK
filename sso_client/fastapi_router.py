@@ -16,16 +16,27 @@ sign-in flow itself is in signin.py.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional
+import os
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
-from .launch import LaunchClient, LaunchConfigError, LazyLaunchClient, load_env_file, logger
+from .launch import (
+    LaunchClient,
+    LaunchConfigError,
+    LaunchRejected,
+    LazyLaunchClient,
+    config_value,
+    load_env_file,
+    logger,
+)
 from .signin import (
     SignInFailure,
     _acall,
+    _afail,
+    _client_id,
     _wants_request,
     ahandle_launch,
     ahandle_redeem,
@@ -95,6 +106,7 @@ def create_launch_router(
     prefix: str = "",
     on_error: Optional[Callable[..., Any]] = None,
     launch_context: Optional[Callable[..., Any]] = None,
+    targets: Optional[Mapping[str, str]] = None,
 ) -> APIRouter:
     """Source side, as one POST endpoint behind your login: the frontend posts
     {"target": "<client_id>", "context": {...}} and opens the returned
@@ -105,6 +117,9 @@ def create_launch_router(
     launch_context      optional launch_context(target, context_from_browser[, request])
                         -> the context to send; build it on the server (from your
                         database) instead of trusting the browser's
+    targets             optional {name: client_id}: the browser sends a name, the
+                        server picks the app; any other name is refused
+                        (404 UNKNOWN_TARGET). launch_context gets the name.
     """
     router = APIRouter(prefix=prefix)
 
@@ -112,9 +127,17 @@ def create_launch_router(
     async def launch_app(request: Request, email: str = Depends(current_user_email)):
         body = await _json_body(request)
         target, context = body.get("target"), body.get("context")
+        client_id = target
+        if targets is not None:
+            client_id = targets.get(target) if isinstance(target, str) else None
+            if client_id is None:
+                refused = LaunchRejected(f"{target!r} is not one of this app's targets", code="unknown_target")
+                return await _afail(on_error or json_error,
+                                    SignInFailure.from_error(refused, email=email, source=_client_id(client)),
+                                    request, what=f"launch to {target}")
         if launch_context is not None:
             context = await _acall(_TargetFirst(launch_context, target), context, request)
-        return await ahandle_launch(client, target, email, context,
+        return await ahandle_launch(client, client_id, email, context,
                                     on_error=on_error or json_error, request=request)
 
     return router
@@ -149,6 +172,7 @@ def add_sso(
     launch_path: str = "/sso/open",
     require_verified_email: Optional[bool] = None,
     required: bool = False,
+    targets: Optional[Mapping[str, str]] = None,
 ) -> Any:
     """Everything a FastAPI app needs for SSO, in one call.
 
@@ -169,6 +193,10 @@ def add_sso(
                         the SSO (default: SSO_REQUIRE_VERIFIED_EMAIL, else off).
     required            True: refuse to start when SSO isn't set up. Default:
                         start anyway, log the problem, and answer SSO_UNAVAILABLE.
+    targets             {name: client_id} of the apps /sso/open may open; the
+                        browser sends the name. Default: one SSO_TARGET_<NAME>
+                        setting per app (SSO_TARGET_INSIGNAI=insignai_staging
+                        -> "insignai"); none set = the browser sends the client_id.
 
     Returns the client (a LazyLaunchClient unless you passed one), for calling
     `await sso.alaunch_url(...)` from your own routes.
@@ -195,7 +223,24 @@ def add_sso(
         app.include_router(create_launch_redeem_router(
             client, on_login, path=redeem_path, prefix=prefix, on_error=on_error))
     if current_user_email is not None:
+        if targets is None:
+            targets = _targets_setting(os.environ if settings is None else settings)
         app.include_router(create_launch_router(
             client, current_user_email, path=launch_path, prefix=prefix, on_error=on_error,
-            launch_context=launch_context))
+            launch_context=launch_context, targets=targets))
     return client
+
+
+def _targets_setting(source: Any) -> Optional[Dict[str, str]]:
+    """One SSO_TARGET_<NAME> setting per app: SSO_TARGET_INSIGNAI=insignai_staging
+    -> {"insignai": "insignai_staging"}. None when there are none."""
+    prefix = "SSO_TARGET_"
+    keys = source.keys() if isinstance(source, Mapping) else dir(source)
+    targets: Dict[str, str] = {}
+    for key in keys:
+        if not isinstance(key, str) or not key.upper().startswith(prefix):
+            continue
+        name, client_id = key[len(prefix):].lower(), config_value(source, key)
+        if name and client_id:
+            targets[name] = client_id.strip()
+    return targets or None

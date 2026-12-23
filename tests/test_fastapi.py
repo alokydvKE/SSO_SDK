@@ -222,6 +222,47 @@ class TestLaunch:
         response = http.post("/sso/open", json={}, headers={"x-user": "a@b.co"})
         assert (response.status_code, response.json()["reason"]) == (422, Reason.INVALID_REQUEST)
 
+    def test_targets_the_server_picks_the_app(self, make_app, orchestrator):
+        seen = {}
+
+        def launch_context(target, from_browser):
+            seen["target"] = target
+            return {}
+
+        http, _ = make_app(current_user_email=current_user_email, launch_context=launch_context,
+                           targets={"persona": "persona_ai"})
+        response = http.post("/sso/open", json={"target": "persona"}, headers={"x-user": "a@b.co"})
+        assert response.status_code == 200
+        assert orchestrator.launches[0]["target"] == "persona_ai"
+        assert seen["target"] == "persona"
+
+    def test_targets_refuse_any_other_name(self, make_app, orchestrator):
+        http, _ = make_app(current_user_email=current_user_email, targets={"persona": "persona_ai"})
+        for body in ({"target": "persona_ai"}, {"target": "other"}, {}):
+            response = http.post("/sso/open", json=body, headers={"x-user": "a@b.co"})
+            assert (response.status_code, response.json()["reason"]) == (404, Reason.UNKNOWN_TARGET)
+        assert orchestrator.launches == []
+
+    def test_targets_from_one_setting_per_app(self, make_app, orchestrator, settings):
+        http, _ = make_app(current_user_email=current_user_email,
+                           settings={**settings, "SSO_TARGET_PERSONA": " persona_ai ", "SSO_TARGET_OTHER": "x_app"})
+        assert http.post("/sso/open", json={"target": "persona"}, headers={"x-user": "a@b.co"}).status_code == 200
+        assert orchestrator.launches[0]["target"] == "persona_ai"
+        response = http.post("/sso/open", json={"target": "persona_ai"}, headers={"x-user": "a@b.co"})
+        assert response.json()["reason"] == Reason.UNKNOWN_TARGET
+
+    def test_targets_from_a_settings_object(self, make_app, orchestrator, settings):
+        obj = SimpleNamespace(**settings, sso_target_persona="persona_ai")
+        http, _ = make_app(current_user_email=current_user_email, settings=obj)
+        assert http.post("/sso/open", json={"target": "persona"}, headers={"x-user": "a@b.co"}).status_code == 200
+        assert orchestrator.launches[0]["target"] == "persona_ai"
+
+    def test_without_targets_the_browser_names_the_app(self, make_app, orchestrator, settings):
+        http, _ = make_app(current_user_email=current_user_email,
+                           settings={**settings, "SSO_TARGET_EMPTY": ""})
+        assert http.post("/sso/open", json={"target": "persona_ai"}, headers={"x-user": "a@b.co"}).status_code == 200
+        assert orchestrator.launches[0]["target"] == "persona_ai"
+
     def test_the_returned_client_opens_apps_from_your_own_routes(self, make_app, orchestrator):
         _, sso = make_app(on_login=login)
         url = asyncio.run(sso.alaunch_url("persona_ai", "a@b.co", {"study": 7}))

@@ -29,13 +29,13 @@ without codes or keys. **What you write:** how to sign a user in by email, and
 
 ### 1. Install
 
-The SDK comes as one file, `sso_client-0.7.0-py3-none-any.whl`: download it
+The SDK comes as one file, `sso_client-0.7.1-py3-none-any.whl`: download it
 from the app's **Integration setup** in the SSO portal (step 1), or get it from
 the SSO team (the SDK's repo is private). Put it in your app's repo, in a
 `vendor/` folder, and add this line to `requirements.txt`:
 
 ```text
-./vendor/sso_client-0.7.0-py3-none-any.whl
+./vendor/sso_client-0.7.1-py3-none-any.whl
 ```
 
 Then `pip install -r requirements.txt`, run from the folder that holds
@@ -288,6 +288,22 @@ add_sso(app, on_login=login_by_email, current_user_email=current_user_email,
 # POST /api/sso/open  {"target": "persona_ai", "context": {...}}  ->  {"launch_url", "expires_in"}
 ```
 
+**Let the server pick the app (0.7.1):** add one line per app to `.env` and the
+browser sends a short name (the part after `SSO_TARGET_`, lower-case) instead of a client ID. The same frontend build then
+works on staging and production, and any other name is refused (`404 UNKNOWN_TARGET`)
+before the SSO is asked. `launch_context` gets the name.
+
+```
+SSO_TARGET_INSIGNAI=insignai_staging
+SSO_TARGET_ENSPEAK=enspeak_staging
+```
+```js
+openApp("insignai", { endpoint: "/api/sso/open", headers: authHeaders() });
+```
+
+Or pass `targets={"insignai": "insignai_staging"}` to `add_sso`. Without either,
+the browser sends the client ID, as before.
+
 From your own routes: `url = await sso.alaunch_url("persona_ai", user.email, context)`
 (`sso` is what `add_sso` returned).
 
@@ -332,6 +348,7 @@ tab.location.replace(body.launch_url);
 | `SSO_ALLOW_HTTP` | `true`: allow http to an SSO on another machine (private network only) |
 | `SSO_ORCHESTRATOR_PUBLIC_KEY_PATH` | pin the SSO's public key instead of fetching it |
 | `SSO_HTTP_TIMEOUT_SECONDS` | default 10 |
+| `SSO_TARGET_<NAME>` | one per app `/sso/open` may open: `SSO_TARGET_INSIGNAI=insignai_staging` lets the browser send `insignai` (see [Opening other apps](#opening-other-apps)) |
 | `SSO_AUDIENCE`, `SSO_ORCHESTRATOR_ISSUER`, `SSO_JWKS_URI` | only if your SSO server changed its defaults |
 | `SSO_LAUNCH_ENDPOINT`, `SSO_REDEEM_ENDPOINT`, `SSO_CONFIG_URI` | instead of `SSO_ORCHESTRATOR_URL` (older `.env` blocks) |
 
@@ -430,6 +447,12 @@ with their reason, code, email and source: `ERROR` for `SSO_UNAVAILABLE` and
 - Errors: `{"detail": {"code": "...", "message": "..."}}`.
 
 ---
+
+## Upgrading from 0.7.0
+
+Swap the file and the line in `requirements.txt`, reinstall, restart. No code or
+`.env` changes. New and optional: `SSO_TARGET_<NAME>` lines / `targets=`, so the
+server picks the app that `/sso/open` opens.
 
 ## Upgrading from 0.6
 
